@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
+from typing import Annotated
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -492,7 +493,7 @@ def custom_openapi():
 app.openapi = custom_openapi
 
 
-async def verify_api_key(current_user: dict = Depends(get_current_user)):
+def verify_api_key(current_user: Annotated[dict, Depends(get_current_user)]):
     """Auth guard — requires valid JWT. Replaces old API-key check."""
     return current_user
 
@@ -522,7 +523,7 @@ class DBModeRequest(BaseModel):
 
 
 @app.get("/api/admin/db-mode")
-def get_db_mode(current_user: dict = Depends(get_current_user)):
+def get_db_mode(current_user: Annotated[dict, Depends(get_current_user)]):
     """Report which DB is active.  Readable by any authenticated user so the
     UI badge can be shown for everyone, not just admins."""
     mode = "live"
@@ -1044,7 +1045,7 @@ def _upsert_pf_rows(conn, table: str, rows: list[dict]):
 
 
 @app.post("/api/admin/pf-import/preview/{owner}", dependencies=[Depends(require_admin)])
-def admin_pf_import_preview(owner: str, file: UploadFile = File(...)):
+def admin_pf_import_preview(owner: str, file: Annotated[UploadFile, File(...)]):
     _pf_table(owner)
     meta, rows, warnings = _parse_pdf_or_400(file)
     for r in rows:
@@ -1056,7 +1057,7 @@ def admin_pf_import_preview(owner: str, file: UploadFile = File(...)):
 
 
 @app.post("/api/admin/pf-import/{owner}", dependencies=[Depends(require_admin)])
-def admin_pf_import(owner: str, file: UploadFile = File(...)):
+def admin_pf_import(owner: str, file: Annotated[UploadFile, File(...)]):
     table = _pf_table(owner)
     meta, rows, warnings = _parse_pdf_or_400(file)
     for r in rows:
@@ -1078,7 +1079,7 @@ def admin_pf_import(owner: str, file: UploadFile = File(...)):
 
 
 @app.post("/api/admin/pf-import/bulk/{owner}", dependencies=[Depends(require_admin)])
-def admin_pf_import_bulk(owner: str, files: list[UploadFile] = File(...)):
+def admin_pf_import_bulk(owner: str, files: Annotated[list[UploadFile], File(...)]):
     table = _pf_table(owner)
     conn = get_conn()
     results = []
@@ -1985,8 +1986,98 @@ def assign_bucket(req: BucketAssignRequest):
 
 # ── ADMIN: STOCKS UPLOAD ─────────────────────────────────────────────────────
 
+_STOCK_COLUMN_MAP = {
+    "Instrument":     "Instrument_Name",
+    "Avg. Cost":      "Purchase_cost",
+    "Avg.Cost":       "Purchase_cost",
+    "Avg Cost":       "Purchase_cost",
+    "Avg. cost":      "Purchase_cost",
+    "Current Value":  "Value_now",
+    "Cur. val":       "Value_now",
+    "Invested":       "Value_at_cost",
+    "Qty.":           "Qty",
+}
+
+
+def _read_stock_frame(content: bytes, ext: str):
+    import pandas as pd
+
+    if ext == "csv":
+        df = pd.read_csv(io.BytesIO(content))
+    else:
+        df = pd.read_excel(io.BytesIO(content))
+
+    # Normalize column names — strip whitespace
+    df.columns = df.columns.str.strip()
+    df.rename(columns={k: v for k, v in _STOCK_COLUMN_MAP.items() if k in df.columns}, inplace=True)
+    return df, pd
+
+
+def _normalize_stock_columns(df):
+    # Handle Ticker: broker may use "Instrument" as the ticker column
+    if "Ticker" not in df.columns and "Instrument_Name" in df.columns:
+        df["Ticker"] = df["Instrument_Name"]
+
+    # Handle Instrument (readable name): copy from Instrument_Name or Ticker
+    if "Instrument_Name" in df.columns:
+        df["Instrument"] = df["Instrument_Name"]
+    elif "Instrument" not in df.columns:
+        df["Instrument"] = df.get("Ticker", "")
+
+    # Drop unnamed/junk columns
+    return df.loc[:, ~df.columns.str.startswith("Unnamed")]
+
+
+def _validate_stock_columns(df):
+    required = {"Ticker", "Qty", "Purchase_cost"}
+    if not required.issubset(set(df.columns)):
+        raise HTTPException(
+            400,
+            f"Missing required columns. Need: {required}. Got: {list(df.columns)}"
+        )
+
+
+def _derive_price_columns(df):
+    # Use LTP / Value_now from file if available; derive whichever is missing
+    if "LTP" not in df.columns and "Value_now" in df.columns:
+        df["LTP"] = df.apply(lambda r: round(r["Value_now"] / r["Qty"], 2) if r["Qty"] else 0, axis=1)
+    elif "LTP" in df.columns and "Value_now" not in df.columns:
+        df["Value_now"] = df["Qty"] * df["LTP"]
+    elif "LTP" not in df.columns and "Value_now" not in df.columns:
+        df["LTP"] = 0
+        df["Value_now"] = 0
+    return df
+
+
+def _replace_stock_table(table: str, final):
+    conn = get_conn()
+    try:
+        # Explicit transaction: sqlite3 runs DDL in autocommit by default,
+        # which made the DROP durable before the inserts — a failed upload
+        # destroyed the table. BEGIN makes drop+create+insert atomic.
+        conn.execute("BEGIN")
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+        conn.execute(f"""
+            CREATE TABLE {table} (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                Ticker TEXT, Instrument TEXT, Qty REAL,
+                Purchase_cost REAL, LTP REAL, Value_now REAL, Value_at_cost REAL
+            )
+        """)
+        conn.executemany(
+            f"INSERT INTO {table} (Ticker, Instrument, Qty, Purchase_cost, LTP, Value_now, Value_at_cost) VALUES (?,?,?,?,?,?,?)",
+            final.values.tolist(),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 @app.post("/api/admin/upload-stocks/{owner}", dependencies=[Depends(require_admin)])
-def upload_stocks(owner: str, file: UploadFile = File(...)):
+def upload_stocks(owner: str, file: Annotated[UploadFile, File(...)]):
     table = _stock_table(owner)
 
     if not file.filename:
@@ -1997,50 +2088,9 @@ def upload_stocks(owner: str, file: UploadFile = File(...)):
         raise HTTPException(400, "Only .csv, .xlsx, or .xls files are accepted")
 
     try:
-        import pandas as pd
-        content = file.file.read()
-
-        if ext == "csv":
-            df = pd.read_csv(io.BytesIO(content))
-        else:
-            df = pd.read_excel(io.BytesIO(content))
-
-        # Normalize column names — strip whitespace
-        df.columns = df.columns.str.strip()
-
-        # Map broker column names to our DB schema
-        COLUMN_MAP = {
-            "Instrument":     "Instrument_Name",
-            "Avg. Cost":      "Purchase_cost",
-            "Avg.Cost":       "Purchase_cost",
-            "Avg Cost":       "Purchase_cost",
-            "Avg. cost":      "Purchase_cost",
-            "Current Value":  "Value_now",
-            "Cur. val":       "Value_now",
-            "Invested":       "Value_at_cost",
-            "Qty.":           "Qty",
-        }
-        df.rename(columns={k: v for k, v in COLUMN_MAP.items() if k in df.columns}, inplace=True)
-
-        # Handle Ticker: broker may use "Instrument" as the ticker column
-        if "Ticker" not in df.columns and "Instrument_Name" in df.columns:
-            df["Ticker"] = df["Instrument_Name"]
-
-        # Handle Instrument (readable name): copy from Instrument_Name or Ticker
-        if "Instrument_Name" in df.columns:
-            df["Instrument"] = df["Instrument_Name"]
-        elif "Instrument" not in df.columns:
-            df["Instrument"] = df.get("Ticker", "")
-
-        # Drop unnamed/junk columns
-        df = df.loc[:, ~df.columns.str.startswith("Unnamed")]
-
-        required = {"Ticker", "Qty", "Purchase_cost"}
-        if not required.issubset(set(df.columns)):
-            raise HTTPException(
-                400,
-                f"Missing required columns. Need: {required}. Got: {list(df.columns)}"
-            )
+        df, pd = _read_stock_frame(file.file.read(), ext)
+        df = _normalize_stock_columns(df)
+        _validate_stock_columns(df)
 
         df = df.dropna(subset=["Ticker"]).reset_index(drop=True)
 
@@ -2049,17 +2099,7 @@ def upload_stocks(owner: str, file: UploadFile = File(...)):
 
         # Compute Value_at_cost from core columns
         df["Value_at_cost"] = df["Qty"] * df["Purchase_cost"]
-
-        # Use LTP / Value_now from file if available; derive whichever is missing
-        if "LTP" not in df.columns and "Value_now" in df.columns:
-            df["LTP"] = df.apply(lambda r: round(r["Value_now"] / r["Qty"], 2) if r["Qty"] else 0, axis=1)
-        elif "LTP" in df.columns and "Value_now" not in df.columns:
-            df["Value_now"] = df["Qty"] * df["LTP"]
-        elif "LTP" in df.columns and "Value_now" in df.columns:
-            pass  # both present, use as-is
-        else:
-            df["LTP"] = 0
-            df["Value_now"] = 0
+        df = _derive_price_columns(df)
 
         # Coerce to numeric, fill NaN with 0
         df["LTP"] = pd.to_numeric(df["LTP"], errors="coerce").fillna(0)
@@ -2076,30 +2116,7 @@ def upload_stocks(owner: str, file: UploadFile = File(...)):
 
         final = df[["Ticker", "Instrument", "Qty", "Purchase_cost", "LTP", "Value_now", "Value_at_cost"]]
 
-        conn = get_conn()
-        try:
-            # Explicit transaction: sqlite3 runs DDL in autocommit by default,
-            # which made the DROP durable before the inserts — a failed upload
-            # destroyed the table. BEGIN makes drop+create+insert atomic.
-            conn.execute("BEGIN")
-            conn.execute(f"DROP TABLE IF EXISTS {table}")
-            conn.execute(f"""
-                CREATE TABLE {table} (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    Ticker TEXT, Instrument TEXT, Qty REAL,
-                    Purchase_cost REAL, LTP REAL, Value_now REAL, Value_at_cost REAL
-                )
-            """)
-            conn.executemany(
-                f"INSERT INTO {table} (Ticker, Instrument, Qty, Purchase_cost, LTP, Value_now, Value_at_cost) VALUES (?,?,?,?,?,?,?)",
-                final.values.tolist(),
-            )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        _replace_stock_table(table, final)
 
         return {"status": "ok", "rows": len(final), "message": f"Replaced {table} with {len(final)} rows"}
     except HTTPException:

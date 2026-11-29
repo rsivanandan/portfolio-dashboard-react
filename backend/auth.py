@@ -14,7 +14,7 @@ import os
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Annotated
 
 import bcrypt
 import jwt
@@ -125,7 +125,7 @@ def decode_token(token: str, expected_type: str = "access") -> dict:
 # ── Auth dependency ───────────────────────────────────────────────────────────
 
 def get_current_user(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
 ):
     if not credentials:
         raise HTTPException(
@@ -152,7 +152,7 @@ def get_current_user(
     return dict(row)
 
 
-def require_admin(current_user: dict = Depends(get_current_user)):
+def require_admin(current_user: Annotated[dict, Depends(get_current_user)]):
     if not current_user["is_admin"]:
         raise HTTPException(status_code=403, detail="Admin access required")
     return current_user
@@ -353,7 +353,7 @@ def login(body: LoginRequest, response: Response, request: Request):
 
 
 @auth_router.post("/refresh")
-def refresh(response: Response, request: Request, refresh_token: Optional[str] = Cookie(default=None)):
+def refresh(response: Response, request: Request, refresh_token: Annotated[str | None, Cookie()] = None):
     if not refresh_token:
         raise HTTPException(401, "No refresh token")
 
@@ -395,12 +395,12 @@ def logout(response: Response):
 
 
 @auth_router.get("/me")
-def me(current_user: dict = Depends(get_current_user)):
+def me(current_user: Annotated[dict, Depends(get_current_user)]):
     return current_user
 
 
 @auth_router.get("/users")
-def list_users(admin: dict = Depends(require_admin)):
+def list_users(admin: Annotated[dict, Depends(require_admin)]):
     conn = get_conn()
     rows = conn.execute(
         "SELECT id, username, email, is_admin, is_approved, created_at FROM users ORDER BY created_at"
@@ -410,7 +410,7 @@ def list_users(admin: dict = Depends(require_admin)):
 
 
 @auth_router.put("/users/{user_id}/approve")
-def approve_user(user_id: int, admin: dict = Depends(require_admin)):
+def approve_user(user_id: int, admin: Annotated[dict, Depends(require_admin)]):
     conn = get_conn()
     try:
         conn.execute("UPDATE users SET is_approved = 1 WHERE id = ?", (user_id,))
@@ -423,7 +423,7 @@ def approve_user(user_id: int, admin: dict = Depends(require_admin)):
 
 
 @auth_router.put("/users/{user_id}/revoke")
-def revoke_user(user_id: int, admin: dict = Depends(require_admin)):
+def revoke_user(user_id: int, admin: Annotated[dict, Depends(require_admin)]):
     if user_id == admin["id"]:
         raise HTTPException(400, "Cannot revoke yourself")
     conn = get_conn()
@@ -436,7 +436,7 @@ def revoke_user(user_id: int, admin: dict = Depends(require_admin)):
 
 
 @auth_router.put("/users/{user_id}/make-admin")
-def make_admin(user_id: int, admin: dict = Depends(require_admin)):
+def make_admin(user_id: int, admin: Annotated[dict, Depends(require_admin)]):
     conn = get_conn()
     try:
         conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (user_id,))
